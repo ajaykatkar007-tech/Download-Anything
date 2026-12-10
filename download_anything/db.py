@@ -334,6 +334,41 @@ class Database:
                 )
             conn.commit()
 
+    def update_segments_batch(
+        self,
+        download_id: str,
+        segments_progress: list[tuple[int, int, Optional[str]]],
+        total_downloaded_bytes: int,
+    ) -> None:
+        """Persist all segments' progress and downloaded_bytes in one transaction."""
+        now = utc_now_iso()
+        with self._lock:
+            conn = self._get_conn()
+            for seg_idx, downloaded_bytes, status in segments_progress:
+                if status is not None:
+                    conn.execute(
+                        """
+                        UPDATE segments
+                        SET downloaded_bytes = ?, status = ?
+                        WHERE download_id = ? AND segment_index = ?
+                        """,
+                        (int(downloaded_bytes), status, download_id, int(seg_idx)),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE segments
+                        SET downloaded_bytes = ?
+                        WHERE download_id = ? AND segment_index = ?
+                        """,
+                        (int(downloaded_bytes), download_id, int(seg_idx)),
+                    )
+            conn.execute(
+                "UPDATE downloads SET downloaded_bytes = ?, updated_at = ? WHERE id = ?",
+                (int(total_downloaded_bytes), now, download_id),
+            )
+            conn.commit()
+
     @staticmethod
     def _row_to_download(row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)

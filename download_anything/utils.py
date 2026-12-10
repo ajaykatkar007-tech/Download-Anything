@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 from urllib.parse import unquote, urlparse
@@ -58,6 +59,23 @@ def get_app_data_dir() -> Path:
         path = Path(base) / "DownloadAnything"
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+_dlog_lock = threading.Lock()
+
+
+def dlog(message: str) -> None:
+    """Append a timestamped debug timing line to debug_timing.log safely."""
+    try:
+        ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+        thread_name = threading.current_thread().name
+        log_path = get_app_data_dir() / "debug_timing.log"
+        line = f"{ts} [{thread_name}] {message}\n"
+        with _dlog_lock:
+            with open(log_path, "a", encoding="utf-8") as fh:
+                fh.write(line)
+    except Exception:
+        pass
 
 
 def get_default_download_dir() -> Path:

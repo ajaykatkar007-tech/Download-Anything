@@ -7,6 +7,7 @@ import os
 import queue
 import sys
 import threading
+import time
 import tkinter as tk
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -154,10 +155,26 @@ class AddDownloadDialog(ctk.CTkToplevel):
 
         btn_row = ctk.CTkFrame(self, fg_color="transparent")
         btn_row.pack(fill="x", padx=18, pady=(0, 16))
-        ctk.CTkButton(btn_row, text="Cancel", fg_color="transparent", border_width=1, command=self.destroy).pack(
+        ctk.CTkButton(
+            btn_row,
+            text="Cancel",
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray10", "gray90"),
+            hover_color=("gray80", "gray25"),
+            border_color=("gray50", "gray40"),
+            command=self.destroy,
+        ).pack(
             side="right", padx=(8, 0)
         )
-        ctk.CTkButton(btn_row, text="Add to Queue (Paused)", fg_color="gray40", command=lambda: self._submit(False)).pack(
+        ctk.CTkButton(
+            btn_row,
+            text="Add to Queue (Paused)",
+            fg_color=("gray82", "gray30"),
+            hover_color=("gray72", "gray40"),
+            text_color=("gray10", "gray95"),
+            command=lambda: self._submit(False),
+        ).pack(
             side="right", padx=(8, 0)
         )
         ctk.CTkButton(btn_row, text="Start Download", command=lambda: self._submit(True)).pack(side="right")
@@ -216,14 +233,14 @@ class AddDownloadDialog(ctk.CTkToplevel):
             return
         self.probe_btn.configure(state="normal", text="Inspect URL")
         if err or not res:
-            self.probe_info_label.configure(text=err or "Probe failed.", text_color="#ef4444")
+            self.probe_info_label.configure(text=err or "Probe failed.", text_color=("#dc2626", "#f87171"))
             return
         if not self.filename_var.get().strip():
             self.filename_var.set(res.filename)
         range_txt = "Multi-segment supported" if res.accept_ranges else "Single-connection only"
         self.probe_info_label.configure(
             text=f"Detected: {res.filename} · {format_bytes(res.total_size)} · {range_txt}",
-            text_color="#14b8a6",
+            text_color=("#0f766e", "#2dd4bf"),
         )
 
     def _submit(self, start_now: bool) -> None:
@@ -324,7 +341,16 @@ class MediaDownloadDialog(ctk.CTkToplevel):
 
         footer = ctk.CTkFrame(self, fg_color="transparent")
         footer.pack(fill="x", padx=18, pady=(0, 16))
-        ctk.CTkButton(footer, text="Close", fg_color="transparent", border_width=1, command=self.destroy).pack(
+        ctk.CTkButton(
+            footer,
+            text="Close",
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray10", "gray90"),
+            hover_color=("gray80", "gray25"),
+            border_color=("gray50", "gray40"),
+            command=self.destroy,
+        ).pack(
             side="right", padx=(8, 0)
         )
         self.download_btn = ctk.CTkButton(footer, text="Download Selected", state="disabled", command=self._start_media)
@@ -359,16 +385,16 @@ class MediaDownloadDialog(ctk.CTkToplevel):
         self._probe_result = res
 
         if res.is_drm:
-            self.meta_label.configure(text=f"DRM Blocked: {res.error_message}", text_color="#ef4444")
+            self.meta_label.configure(text=f"DRM Blocked: {res.error_message}", text_color=("#dc2626", "#f87171"))
             return
         if res.error_message:
-            self.meta_label.configure(text=res.error_message, text_color="#ef4444")
+            self.meta_label.configure(text=res.error_message, text_color=("#dc2626", "#f87171"))
             return
 
         ff_note = "ffmpeg detected (HD merge enabled)" if res.ffmpeg_available else "ffmpeg not found (combined streams only)"
         self.meta_label.configure(
             text=f"{res.title} · {len(res.formats)} formats · {ff_note}",
-            text_color="#14b8a6",
+            text_color=("#0f766e", "#2dd4bf"),
         )
         if not res.formats:
             return
@@ -505,7 +531,16 @@ class SettingsDialog(ctk.CTkToplevel):
 
         footer = ctk.CTkFrame(self, fg_color="transparent")
         footer.pack(fill="x", padx=18, pady=(0, 16))
-        ctk.CTkButton(footer, text="Cancel", fg_color="transparent", border_width=1, command=self.destroy).pack(
+        ctk.CTkButton(
+            footer,
+            text="Cancel",
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray10", "gray90"),
+            hover_color=("gray80", "gray25"),
+            border_color=("gray50", "gray40"),
+            command=self.destroy,
+        ).pack(
             side="right", padx=(8, 0)
         )
         ctk.CTkButton(footer, text="Save Settings", command=self._save).pack(side="right")
@@ -548,7 +583,7 @@ class SettingsDialog(ctk.CTkToplevel):
         if self.startup_var.get() or sys.platform == "win32":
             set_windows_startup(self.startup_var.get())
         self.app.engine.process_queue()
-        self.app.refresh_table()
+        self.app.refresh_table(force=True)
         self.destroy()
 
 
@@ -593,7 +628,15 @@ class ExtensionBridgeDialog(ctk.CTkToplevel):
         self.tok_entry.configure(state="readonly")
         self.tok_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
         ctk.CTkButton(tok_row, text="Copy", width=75, command=self._copy_token).pack(side="left", padx=(0, 6))
-        ctk.CTkButton(tok_row, text="Rotate", width=75, fg_color="gray40", command=self._rotate).pack(side="left")
+        ctk.CTkButton(
+            tok_row,
+            text="Rotate",
+            width=75,
+            fg_color=("gray82", "gray30"),
+            hover_color=("gray72", "gray40"),
+            text_color=("gray10", "gray95"),
+            command=self._rotate,
+        ).pack(side="left")
 
         ctk.CTkButton(frame, text="Done", command=self.destroy).pack(anchor="e", pady=(10, 0))
 
@@ -642,6 +685,10 @@ class DownloadAnythingApp(ctk.CTk):
         self._search_var = tk.StringVar(value="")
         self._selected_id: Optional[str] = None
         self._row_widgets: dict[str, dict[str, Any]] = {}
+        self._row_cache: dict[str, dict[str, Any]] = {}
+        self._last_footer_text = ""
+        self._last_refresh_time = 0.0
+        self._refresh_pending = False
         self._last_clipboard_seen = ""
         self._clipboard_prompt_open = False
         self._tray_icon: Optional[pystray.Icon] = None
@@ -655,9 +702,9 @@ class DownloadAnythingApp(ctk.CTk):
         if start_minimized:
             self.withdraw()
 
-        self.refresh_table()
+        self.refresh_table(force=True)
         self.after(150, self._process_ui_queue)
-        self.after(400, self._periodic_refresh)
+        self.after(500, self._periodic_refresh)
         self.after(1200, self._poll_clipboard)
 
     def run_on_ui(self, fn: Callable[[], None]) -> None:
@@ -685,12 +732,29 @@ class DownloadAnythingApp(ctk.CTk):
             width=125,
             fg_color="#0f766e",
             hover_color="#0d9488",
+            text_color=("white", "white"),
             command=lambda: MediaDownloadDialog(self),
         ).pack(side="left", padx=4, pady=12)
-        ctk.CTkButton(toolbar, text="Pause All", width=90, fg_color="gray35", command=self.engine.pause_all).pack(
+        ctk.CTkButton(
+            toolbar,
+            text="Pause All",
+            width=90,
+            fg_color=("gray82", "gray30"),
+            hover_color=("gray72", "gray40"),
+            text_color=("gray10", "gray95"),
+            command=self.engine.pause_all,
+        ).pack(
             side="left", padx=4, pady=12
         )
-        ctk.CTkButton(toolbar, text="Resume All", width=95, fg_color="gray35", command=self.engine.resume_all).pack(
+        ctk.CTkButton(
+            toolbar,
+            text="Resume All",
+            width=95,
+            fg_color=("gray82", "gray30"),
+            hover_color=("gray72", "gray40"),
+            text_color=("gray10", "gray95"),
+            command=self.engine.resume_all,
+        ).pack(
             side="left", padx=4, pady=12
         )
 
@@ -700,6 +764,9 @@ class DownloadAnythingApp(ctk.CTk):
             width=90,
             fg_color="transparent",
             border_width=1,
+            text_color=("gray10", "gray90"),
+            hover_color=("gray80", "gray25"),
+            border_color=("gray50", "gray40"),
             command=lambda: SettingsDialog(self),
         ).pack(side="right", padx=(4, 16), pady=12)
         ctk.CTkButton(
@@ -708,6 +775,9 @@ class DownloadAnythingApp(ctk.CTk):
             width=105,
             fg_color="transparent",
             border_width=1,
+            text_color=("gray10", "gray90"),
+            hover_color=("gray80", "gray25"),
+            border_color=("gray50", "gray40"),
             command=lambda: ExtensionBridgeDialog(self),
         ).pack(side="right", padx=4, pady=12)
 
@@ -737,7 +807,7 @@ class DownloadAnythingApp(ctk.CTk):
             width=260,
         )
         search_entry.pack(side="right")
-        self._search_var.trace_add("write", lambda *_: self.refresh_table())
+        self._search_var.trace_add("write", lambda *_: self.refresh_table(force=True))
 
         # Table Header
         header = ctk.CTkFrame(self, height=34, corner_radius=6)
@@ -783,6 +853,7 @@ class DownloadAnythingApp(ctk.CTk):
             text="Cancel Pending Shutdown",
             height=24,
             fg_color="#b91c1c",
+            text_color=("white", "white"),
             command=self._cancel_shutdown,
         )
 
@@ -801,16 +872,23 @@ class DownloadAnythingApp(ctk.CTk):
     def _select_tab(self, tab: str) -> None:
         self._current_tab = tab
         self._update_tab_styles()
-        self.refresh_table()
+        self.refresh_table(force=True)
 
     def _update_tab_styles(self) -> None:
         for tab, btn in self.tab_buttons.items():
             if tab == self._current_tab:
-                btn.configure(fg_color="#0f766e", text_color="white")
+                btn.configure(fg_color="#0f766e", text_color=("white", "white"))
             else:
                 btn.configure(fg_color=("gray82", "gray25"), text_color=("gray15", "gray90"))
 
-    def refresh_table(self) -> None:
+    def refresh_table(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and (now - self._last_refresh_time < 0.5):
+            self._refresh_pending = True
+            return
+        self._last_refresh_time = now
+        self._refresh_pending = False
+
         tab_map = {
             "All": None,
             "Downloading": "downloading",
@@ -827,20 +905,31 @@ class DownloadAnythingApp(ctk.CTk):
             ]
 
         desired_ids = [d["id"] for d in items]
-        existing_ids = list(self._row_widgets.keys())
+        desired_set = set(desired_ids)
 
-        if desired_ids != existing_ids:
-            for child in self.table_body.winfo_children():
-                if child is not self.empty_label:
-                    child.destroy()
-            self._row_widgets.clear()
+        # Remove only rows that no longer belong in the current view
+        for did in list(self._row_widgets.keys()):
+            if did not in desired_set:
+                self._row_widgets[did]["frame"].destroy()
+                del self._row_widgets[did]
+                self._row_cache.pop(did, None)
 
-            if not items:
+        if not items:
+            if not self.empty_label.winfo_manager():
                 self.empty_label.pack(pady=48)
-            else:
+        else:
+            if self.empty_label.winfo_manager():
                 self.empty_label.pack_forget()
-                for item in items:
+            for item in items:
+                if item["id"] not in self._row_widgets:
                     self._create_row_widget(item)
+
+            if list(self._row_widgets.keys()) != desired_ids:
+                for did in desired_ids:
+                    self._row_widgets[did]["frame"].pack_forget()
+                for did in desired_ids:
+                    self._row_widgets[did]["frame"].pack(fill="x", pady=3, padx=2)
+                self._row_widgets = {did: self._row_widgets[did] for did in desired_ids}
 
         total_speed = 0.0
         active_count = 0
@@ -851,9 +940,12 @@ class DownloadAnythingApp(ctk.CTk):
                 total_speed += speed_bps
             self._update_row_widget(item, speed_bps, eta_s, live_bytes)
 
-        self.footer_label.configure(
-            text=f"Bridge 127.0.0.1:{self.bridge_port} · Active: {active_count} · Speed: {format_speed(total_speed)}"
+        footer_text = (
+            f"Bridge 127.0.0.1:{self.bridge_port} · Active: {active_count} · Speed: {format_speed(total_speed)}"
         )
+        if footer_text != self._last_footer_text:
+            self._last_footer_text = footer_text
+            self.footer_label.configure(text=footer_text)
 
     def _create_row_widget(self, item: dict[str, Any]) -> None:
         did = item["id"]
@@ -909,15 +1001,24 @@ class DownloadAnythingApp(ctk.CTk):
         eta_s: Optional[float],
         live_bytes: int,
     ) -> None:
-        widgets = self._row_widgets.get(item["id"])
+        did = item["id"]
+        widgets = self._row_widgets.get(did)
         if not widgets:
             return
+        cache = self._row_cache.setdefault(did, {})
         total = int(item.get("total_size") or 0)
         done = max(int(item.get("downloaded_bytes") or 0), live_bytes)
         status = item["status"]
 
-        widgets["name"].configure(text=item["filename"])
-        widgets["size"].configure(text=format_bytes(total) if total > 0 else format_bytes(done))
+        name_val = item["filename"]
+        if cache.get("name") != name_val:
+            cache["name"] = name_val
+            widgets["name"].configure(text=name_val)
+
+        size_val = format_bytes(total) if total > 0 else format_bytes(done)
+        if cache.get("size") != size_val:
+            cache["size"] = size_val
+            widgets["size"].configure(text=size_val)
 
         if status == "completed":
             ratio = 1.0
@@ -926,36 +1027,60 @@ class DownloadAnythingApp(ctk.CTk):
         else:
             ratio = 0.0
 
-        widgets["bar"].set(ratio)
-        widgets["pct"].configure(text=f"{int(ratio * 100)}%")
-        widgets["speed"].configure(text=format_speed(speed_bps) if status == "downloading" else "--")
-        widgets["eta"].configure(text=format_eta(eta_s) if status == "downloading" else "--")
+        if cache.get("ratio") != ratio:
+            cache["ratio"] = ratio
+            widgets["bar"].set(ratio)
+
+        pct_val = f"{int(ratio * 100)}%"
+        if cache.get("pct") != pct_val:
+            cache["pct"] = pct_val
+            widgets["pct"].configure(text=pct_val)
+
+        speed_val = format_speed(speed_bps) if status == "downloading" else "--"
+        if cache.get("speed") != speed_val:
+            cache["speed"] = speed_val
+            widgets["speed"].configure(text=speed_val)
+
+        eta_val = format_eta(eta_s) if status == "downloading" else "--"
+        if cache.get("eta") != eta_val:
+            cache["eta"] = eta_val
+            widgets["eta"].configure(text=eta_val)
 
         status_text = status.capitalize()
-        color = ("gray20", "gray85")
+        color: Any = ("gray20", "gray85")
         if status == "completed":
-            color = "#10b981"
+            color = ("#047857", "#10b981")
         elif status == "downloading":
-            color = "#14b8a6"
+            color = ("#0f766e", "#2dd4bf")
+            if done == 0:
+                stage = self.engine.get_stage(did)
+                if stage:
+                    status_text = stage
         elif status == "failed":
-            color = "#ef4444"
+            color = ("#dc2626", "#f87171")
             err = (item.get("error_message") or "").strip()
             if err:
                 status_text = f"Failed: {err[:32]}"
         elif status == "scheduled":
-            color = "#f59e0b"
+            color = ("#b45309", "#f59e0b")
             status_text = f"Scheduled ({item.get('scheduled_at', '')[11:16]})"
-        widgets["status"].configure(text=status_text, text_color=color)
 
-        selected = item["id"] == self._selected_id
-        widgets["frame"].configure(
-            border_width=1 if selected else 0,
-            border_color="#14b8a6" if selected else "gray30",
-        )
+        if cache.get("status_text") != status_text or cache.get("color") != color:
+            cache["status_text"] = status_text
+            cache["color"] = color
+            widgets["status"].configure(text=status_text, text_color=color)
+
+        selected = did == self._selected_id
+        if cache.get("selected") != selected:
+            cache["selected"] = selected
+            widgets["frame"].configure(
+                border_width=1 if selected else 0,
+                border_color=("#0f766e", "#14b8a6") if selected else ("gray75", "gray30"),
+            )
 
     def _select_row(self, download_id: str) -> None:
         self._selected_id = download_id
-        self.refresh_table()
+        self.refresh_table(force=True)
 
     def _on_double_click(self, download_id: str) -> None:
         row = self.db.get_download(download_id)
@@ -966,7 +1091,7 @@ class DownloadAnythingApp(ctk.CTk):
 
     def _show_context_menu(self, event: tk.Event[Any], download_id: str) -> None:
         self._selected_id = download_id
-        self.refresh_table()
+        self.refresh_table(force=True)
         try:
             self.ctx_menu.tk_popup(event.x_root, event.y_root)
         finally:
@@ -1016,7 +1141,7 @@ class DownloadAnythingApp(ctk.CTk):
         if not remove_file:
             self.db.delete_download(self._selected_id)
         self._selected_id = None
-        self.refresh_table()
+        self.refresh_table(force=True)
 
     # ── Clipboard Monitoring ─────────────────────────────────────────────────
 
@@ -1078,7 +1203,7 @@ class DownloadAnythingApp(ctk.CTk):
         cancel_windows_shutdown()
         self.shutdown_banner_btn.pack_forget()
         self.scheduler.reset_shutdown_arm()
-        self.refresh_table()
+        self.refresh_table(force=True)
 
     def minimize_to_tray(self) -> None:
         self.withdraw()
@@ -1099,14 +1224,21 @@ class DownloadAnythingApp(ctk.CTk):
         self.destroy()
 
     def _process_ui_queue(self) -> None:
+        needs_refresh = False
         try:
             while True:
                 fn = self._ui_queue.get_nowait()
-                fn()
+                if fn == self.refresh_table:
+                    needs_refresh = True
+                else:
+                    fn()
         except queue.Empty:
             pass
+        if needs_refresh:
+            self.refresh_table()
         self.after(150, self._process_ui_queue)
 
     def _periodic_refresh(self) -> None:
-        self.refresh_table()
+        if self._refresh_pending or (time.monotonic() - self._last_refresh_time >= 0.5):
+            self.refresh_table()
         self.after(500, self._periodic_refresh)

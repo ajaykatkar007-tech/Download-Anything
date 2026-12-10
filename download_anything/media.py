@@ -139,6 +139,7 @@ def probe_media(
         "no_warnings": True,
         "noplaylist": True,
         "skip_download": True,
+        "socket_timeout": 15,
         "http_headers": http_headers,
     }
     if proxy_url.strip():
@@ -364,6 +365,7 @@ def download_media(
         "fragment_retries": 8,
         "quiet": True,
         "no_warnings": True,
+        "socket_timeout": 15,
         "http_headers": http_headers,
         "progress_hooks": [_hook],
         "postprocessor_hooks": [_post_hook],
