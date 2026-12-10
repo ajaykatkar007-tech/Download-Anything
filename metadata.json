@@ -1,0 +1,6 @@
+{
+  "name": "Download Anything",
+  "description": "Multi-segment Windows desktop download manager with yt-dlp media extraction, local HTTP bridge, and Chrome/Edge MV3 browser extension.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

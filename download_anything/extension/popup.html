@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Download Anything</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="popup">
+      <header class="header">
+        <div class="brand">
+          <img src="icons/icon48.png" alt="Download Anything" width="24" height="24" />
+          <h1>Download Anything</h1>
+        </div>
+        <span id="connStatus" class="status-text">Not checked</span>
+      </header>
+
+      <section class="section">
+        <label class="toggle-row">
+          <span>Intercept browser downloads</span>
+          <input type="checkbox" id="enabledToggle" />
+        </label>
+        <label class="toggle-row">
+          <span>Show floating video/audio button</span>
+          <input type="checkbox" id="mediaBtnToggle" />
+        </label>
+      </section>
+
+      <section class="section">
+        <h2>Desktop App Bridge (127.0.0.1)</h2>
+        <div class="field-grid">
+          <label class="field">
+            <span>Port</span>
+            <input type="number" id="portInput" placeholder="e.g. 54321" />
+          </label>
+          <label class="field">
+            <span>API Token</span>
+            <input type="password" id="tokenInput" placeholder="Paste token from app" />
+          </label>
+        </div>
+        <div class="btn-row">
+          <button id="saveConnBtn" class="btn primary">Save & Test</button>
+          <button id="sendPageBtn" class="btn secondary">Send Page Media</button>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="ext-header">
+          <h2>Captured File Extensions</h2>
+          <button id="resetExtBtn" class="link-btn" type="button">Reset Defaults</button>
+        </div>
+        <div class="add-ext-row">
+          <input type="text" id="newExtInput" placeholder="Add extension (e.g. dmg)" />
+          <button id="addExtBtn" class="btn secondary" type="button">Add</button>
+        </div>
+        <div id="extList" class="ext-list"></div>
+      </section>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>
