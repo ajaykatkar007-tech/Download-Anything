@@ -749,6 +749,14 @@ class DownloadEngine:
             if free_bytes < needed + (1024 * 1024):
                 raise DownloadError("Disk is full. Not enough free space for this file.")
 
+        # Some CDNs omit Accept-Ranges on a HEAD response but honour range GETs. Confirm
+        # before falling back to a single connection, which is a large throughput loss.
+        if not accept_ranges and total_size > 0:
+            self._set_stage(state, "Checking range support...")
+            if self._probe_range_support(row, use_url, proxy_url):
+                accept_ranges = True
+                self.db.update_download(download_id, accept_ranges=True)
+
         if accept_ranges and total_size > 0:
             self._run_segmented_transfer(row, state, use_url, total_size, part_path, proxy_url)
         else:
@@ -773,6 +781,50 @@ class DownloadEngine:
         os.replace(part_path, final_path)
         actual_size = final_path.stat().st_size if final_path.exists() else state.downloaded_bytes
         self._finalize_completed(download_id, final_path, actual_size, category)
+
+    def _probe_range_support(
+        self,
+        row: dict[str, Any],
+        url: str,
+        proxy_url: str,
+    ) -> bool:
+        """Return True when the server honours byte ranges, even if it never advertised them.
+
+        Many CDNs answer a range GET with 206 + Content-Range while omitting
+        Accept-Ranges from the HEAD response. Committing to a single connection in
+        that case costs most of the available throughput.
+        """
+        session = _build_session(
+            headers=row.get("headers"),
+            cookies=row.get("cookies"),
+            user_agent=row.get("user_agent") or "",
+            referer=row.get("referer") or "",
+            basic_auth_user=row.get("basic_auth_user") or "",
+            basic_auth_pass=row.get("basic_auth_pass") or "",
+            proxy_url=proxy_url,
+            pool_size=1,
+        )
+        resp = None
+        try:
+            resp = session.get(
+                url,
+                headers={"Range": "bytes=0-0"},
+                stream=True,
+                allow_redirects=True,
+                timeout=(8, 15),
+            )
+            if resp.status_code != 206:
+                return False
+            return bool(resp.headers.get("Content-Range"))
+        except Exception:
+            return False
+        finally:
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+            session.close()
 
     def _run_segmented_transfer(
         self,
@@ -1099,8 +1151,12 @@ class DownloadEngine:
                             raise
                         except Exception as exc:
                             attempt += 1
+                            # "retrying" is deliberately not "pending": a pending segment is
+                            # claimable by _claim_or_steal_segment, and letting another worker
+                            # grab this range during the backoff sleep means two live responses
+                            # writing the same byte range from different stream positions.
                             with coord_lock:
-                                seg["status"] = "pending"
+                                seg["status"] = "retrying"
                             dlog(f"seg[{seg_idx}] retry {attempt}/{MAX_RETRIES} id={download_id} err={exc!r}")
                             if attempt > MAX_RETRIES:
                                 with coord_lock:
