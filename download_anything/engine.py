@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,9 +37,11 @@ from utils import (
 
 CHUNK_SIZE = 524288  # 512 KB network read buffer
 WRITE_BUFFER_SIZE = 2 * 1024 * 1024  # 2 MB buffered disk writer per worker
-MIN_STEAL_BYTES = 512 * 1024  # Split active segment only when >= 1 MB remains
+MIN_SEGMENT_BYTES = 512 * 1024  # smallest initial segment, so big files get all workers
+MIN_STEAL_BYTES = 2 * 1024 * 1024  # split only when the largest segment has >= 4 MB left
 MAX_SEGMENTS = 32
 DEFAULT_SEGMENTS = 16
+SPEED_WINDOW_SECONDS = 3.0  # rolling average window for the displayed rate
 SOCKET_RCVBUF_BYTES = 1024 * 1024  # 1 MB TCP receive buffer per socket
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -76,29 +79,39 @@ class RuntimeTransferState:
     stage: str = ""
     started_at: float = field(default_factory=time.monotonic)
     segment_timings: dict[int, tuple[float, float, int]] = field(default_factory=dict)
-    _window_bytes: int = 0
-    _window_start: float = field(default_factory=time.monotonic)
+    _speed_samples: deque[tuple[float, int]] = field(default_factory=deque)
 
     def add_bytes(self, delta: int) -> None:
+        """Track progress and keep a rolling-average speed.
+
+        A 3-second sliding window keeps the displayed rate steady, the way IDM's
+        does. The previous 0.45s EWMA reacted to every stall and segment re-split,
+        so the number jumped between 3 and 6 MB/s on a link that was actually flat.
+        """
         with self.lock:
             self.downloaded_bytes += delta
-            self._window_bytes += delta
             now = time.monotonic()
-            elapsed = now - self._window_start
-            if elapsed >= 0.45:
-                inst_speed = self._window_bytes / max(0.001, elapsed)
-                self.speed_bps = (
-                    inst_speed
-                    if self.speed_bps <= 0
-                    else (self.speed_bps * 0.55 + inst_speed * 0.45)
-                )
-                self._window_bytes = 0
-                self._window_start = now
+            self._speed_samples.append((now, delta))
+            cutoff = now - SPEED_WINDOW_SECONDS
+            while self._speed_samples and self._speed_samples[0][0] < cutoff:
+                self._speed_samples.popleft()
+            span = now - self._speed_samples[0][0]
+            if span >= 0.25:
+                window_bytes = sum(b for _t, b in self._speed_samples)
+                self.speed_bps = window_bytes / span
                 if self.total_size > 0 and self.speed_bps > 1:
                     remaining = max(0, self.total_size - self.downloaded_bytes)
                     self.eta_seconds = remaining / self.speed_bps
                 else:
                     self.eta_seconds = None
+
+    def snapshot_metrics(self) -> tuple[float, Optional[float], int]:
+        """Speed, ETA and byte count for the UI, with a stalled transfer shown as 0 B/s."""
+        with self.lock:
+            speed = self.speed_bps
+            if self._speed_samples and (time.monotonic() - self._speed_samples[-1][0]) > 1.0:
+                speed = 0.0
+            return speed, self.eta_seconds, self.downloaded_bytes
 
 
 class _TunedHTTPAdapter(HTTPAdapter):
@@ -373,10 +386,9 @@ class DownloadEngine:
         """Return (speed_bps, eta_seconds, live_downloaded_bytes)."""
         with self._lock:
             state = self._states.get(download_id)
-            if not state:
-                return 0.0, None, 0
-            with state.lock:
-                return state.speed_bps, state.eta_seconds, state.downloaded_bytes
+        if not state:
+            return 0.0, None, 0
+        return state.snapshot_metrics()
 
     def get_stage(self, download_id: str) -> str:
         """Return current in-memory connection/retry stage text for a download."""
@@ -840,8 +852,8 @@ class DownloadEngine:
         desired_n = max(1, min(MAX_SEGMENTS, int(row.get("segments_count") or DEFAULT_SEGMENTS)))
 
         if not segments:
-            # Ensure each initial segment gets at least MIN_STEAL_BYTES
-            n = max(1, min(desired_n, total_size // MIN_STEAL_BYTES or 1))
+            # Ensure each initial segment gets at least MIN_SEGMENT_BYTES
+            n = max(1, min(desired_n, total_size // MIN_SEGMENT_BYTES or 1))
             chunk_len = total_size // n
             built: list[tuple[int, int, int]] = []
             for idx in range(n):
@@ -1017,7 +1029,19 @@ class DownloadEngine:
 
                     seg = _claim_or_steal_segment()
                     if seg is None:
-                        return
+                        # Nothing claimable and nothing worth splitting right now. A sibling
+                        # may free up a splittable segment in a moment, so wait instead of
+                        # retiring: workers retiring early is why throughput fell away
+                        # towards the end of a download instead of staying flat.
+                        with coord_lock:
+                            all_settled = all(
+                                s["status"] in {"completed", "failed"}
+                                for s in seg_table.values()
+                            )
+                        if all_settled:
+                            return
+                        time.sleep(0.1)
+                        continue
 
                     seg_idx = seg["idx"]
                     attempt = 0
@@ -1182,7 +1206,7 @@ class DownloadEngine:
 
         pending_or_active = sum(1 for s in seg_table.values() if s["status"] != "completed")
         # Launch up to desired_n persistent workers (even if fewer initial segments exist, extra workers steal halves immediately)
-        max_possible = max(1, min(MAX_SEGMENTS, desired_n, total_size // MIN_STEAL_BYTES or 1))
+        max_possible = max(1, min(MAX_SEGMENTS, desired_n, total_size // MIN_SEGMENT_BYTES or 1))
         pool_size = max(max_possible, min(MAX_SEGMENTS, pending_or_active))
         errors: list[Exception] = []
         try:
