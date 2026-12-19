@@ -38,10 +38,10 @@ from utils import (
 CHUNK_SIZE = 524288  # 512 KB network read buffer
 WRITE_BUFFER_SIZE = 2 * 1024 * 1024  # 2 MB buffered disk writer per worker
 MIN_SEGMENT_BYTES = 512 * 1024  # smallest initial segment, so big files get all workers
-MIN_STEAL_BYTES = 2 * 1024 * 1024  # split only when the largest segment has >= 4 MB left
+MIN_STEAL_BYTES = 4 * 1024 * 1024  # split only when the largest segment has >= 8 MB left
 MAX_SEGMENTS = 32
 DEFAULT_SEGMENTS = 16
-SPEED_WINDOW_SECONDS = 3.0  # rolling average window for the displayed rate
+SPEED_WINDOW_SECONDS = 8.0  # rolling average window for the displayed rate
 SOCKET_RCVBUF_BYTES = 1024 * 1024  # 1 MB TCP receive buffer per socket
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
