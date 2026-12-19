@@ -97,11 +97,11 @@ class AddDownloadDialog(ctk.CTkToplevel):
         grid_row.pack(fill="x", pady=(2, 10))
         grid_row.grid_columnconfigure((0, 1, 2), weight=1)
 
-        ctk.CTkLabel(grid_row, text="Segments (1-16)").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        ctk.CTkLabel(grid_row, text="Segments (1-32)").grid(row=0, column=0, sticky="w", padx=(0, 8))
         ctk.CTkLabel(grid_row, text="Speed Limit (KB/s, 0=Unlim)").grid(row=0, column=1, sticky="w", padx=4)
         ctk.CTkLabel(grid_row, text="Schedule (HH:MM or blank)").grid(row=0, column=2, sticky="w", padx=(8, 0))
 
-        self.segments_var = tk.StringVar(value=settings.get("segments_count", "8"))
+        self.segments_var = tk.StringVar(value=settings.get("segments_count", "16"))
         ctk.CTkEntry(grid_row, textvariable=self.segments_var).grid(row=1, column=0, sticky="ew", padx=(0, 8), pady=(2, 0))
 
         self.speed_var = tk.StringVar(value="0")
@@ -250,9 +250,9 @@ class AddDownloadDialog(ctk.CTkToplevel):
             return
 
         try:
-            segs = max(1, min(16, int(self.segments_var.get() or 8)))
+            segs = max(1, min(32, int(self.segments_var.get() or 16)))
         except ValueError:
-            segs = 8
+            segs = 16
         try:
             speed_kbps = max(0, int(self.speed_var.get() or 0))
         except ValueError:
@@ -456,7 +456,7 @@ class SettingsDialog(ctk.CTkToplevel):
         num_grid = ctk.CTkFrame(body, fg_color="transparent")
         num_grid.pack(fill="x", pady=(2, 10))
         num_grid.grid_columnconfigure((0, 1, 2), weight=1)
-        ctk.CTkLabel(num_grid, text="Segments (1-16)").grid(row=0, column=0, sticky="w", padx=(0, 6))
+        ctk.CTkLabel(num_grid, text="Segments (1-32)").grid(row=0, column=0, sticky="w", padx=(0, 6))
         ctk.CTkLabel(num_grid, text="Global Limit (KB/s)").grid(row=0, column=1, sticky="w", padx=6)
         ctk.CTkLabel(num_grid, text="Max Parallel").grid(row=0, column=2, sticky="w", padx=(6, 0))
 
@@ -552,9 +552,9 @@ class SettingsDialog(ctk.CTkToplevel):
 
     def _save(self) -> None:
         try:
-            segs = max(1, min(16, int(self.segments_var.get() or 8)))
+            segs = max(1, min(32, int(self.segments_var.get() or 16)))
         except ValueError:
-            segs = 8
+            segs = 16
         try:
             speed = max(0, int(self.speed_var.get() or 0))
         except ValueError:

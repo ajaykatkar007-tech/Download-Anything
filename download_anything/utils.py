@@ -233,18 +233,23 @@ class TokenBucketRateLimiter:
     def __init__(self, rate_bytes_per_sec: int = 0) -> None:
         self._lock = threading.Lock()
         self._rate = max(0, int(rate_bytes_per_sec))
+        self._rate_fast = self._rate
         self._capacity = float(max(65536, self._rate))
         self._tokens = self._capacity
         self._last_time = time.monotonic()
 
     @property
     def rate(self) -> int:
-        with self._lock:
-            return self._rate
+        return self._rate_fast
+
+    @property
+    def is_unlimited(self) -> bool:
+        return self._rate_fast <= 0
 
     def set_rate(self, rate_bytes_per_sec: int) -> None:
         with self._lock:
             self._rate = max(0, int(rate_bytes_per_sec))
+            self._rate_fast = self._rate
             self._capacity = float(max(65536, self._rate))
             self._tokens = min(self._tokens, self._capacity)
             self._last_time = time.monotonic()
@@ -252,10 +257,10 @@ class TokenBucketRateLimiter:
     def acquire(
         self,
         num_bytes: int,
-        stop_events: Optional[list[threading.Event]] = None,
+        stop_events: Optional[tuple[threading.Event, ...] | list[threading.Event]] = None,
     ) -> bool:
         """Wait until `num_bytes` tokens are available. Returns False if interrupted."""
-        if num_bytes <= 0:
+        if num_bytes <= 0 or self._rate_fast <= 0:
             return True
         while True:
             if stop_events and any(ev.is_set() for ev in stop_events):

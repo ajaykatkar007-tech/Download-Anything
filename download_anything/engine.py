@@ -6,6 +6,7 @@ import os
 import random
 import re
 import shutil
+import socket
 import sys
 import threading
 import time
@@ -16,7 +17,9 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import requests
+from requests.adapters import HTTPAdapter
 from requests.auth import HTTPBasicAuth
+from urllib3.connection import HTTPConnection
 
 from db import Database, utc_now_iso
 from media import MediaCancelledOrPaused, download_media
@@ -31,7 +34,12 @@ from utils import (
     sanitize_filename,
 )
 
-CHUNK_SIZE = 262144  # 256 KB buffer
+CHUNK_SIZE = 524288  # 512 KB network read buffer
+WRITE_BUFFER_SIZE = 2 * 1024 * 1024  # 2 MB buffered disk writer per worker
+MIN_STEAL_BYTES = 512 * 1024  # Split active segment only when >= 1 MB remains
+MAX_SEGMENTS = 32
+DEFAULT_SEGMENTS = 16
+SOCKET_RCVBUF_BYTES = 1024 * 1024  # 1 MB TCP receive buffer per socket
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -93,6 +101,36 @@ class RuntimeTransferState:
                     self.eta_seconds = None
 
 
+class _TunedHTTPAdapter(HTTPAdapter):
+    """HTTPAdapter configured with larger connection pools, TCP_NODELAY, and 1 MB SO_RCVBUF."""
+
+    def init_poolmanager(self, connections: int, maxsize: int, block: bool = False, **pool_kwargs: Any) -> Any:
+        socket_opts = list(HTTPConnection.default_socket_options)
+        socket_opts.append((socket.SOL_SOCKET, socket.SO_RCVBUF, SOCKET_RCVBUF_BYTES))
+        pool_kwargs["socket_options"] = socket_opts
+        try:
+            return super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+        except TypeError:
+            pool_kwargs.pop("socket_options", None)
+            return super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+
+
+def _iter_fast_chunks(resp: requests.Response, chunk_size: int = CHUNK_SIZE):
+    """Read directly from urllib3 raw stream for identity-encoded bodies to avoid iter_content overhead."""
+    enc = (resp.headers.get("Content-Encoding") or "").strip().lower()
+    if enc in {"", "identity"} and getattr(resp, "raw", None) is not None:
+        raw = resp.raw
+        while True:
+            chunk = raw.read(chunk_size, decode_content=False)
+            if not chunk:
+                break
+            yield chunk
+    else:
+        for chunk in resp.iter_content(chunk_size=chunk_size):
+            if chunk:
+                yield chunk
+
+
 def _build_session(
     headers: Optional[dict[str, str]] = None,
     cookies: Optional[dict[str, str]] = None,
@@ -101,14 +139,20 @@ def _build_session(
     basic_auth_user: str = "",
     basic_auth_pass: str = "",
     proxy_url: str = "",
+    pool_size: int = 8,
 ) -> requests.Session:
     session = requests.Session()
     session.max_redirects = 10
+
+    adapter = _TunedHTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
 
     merged_headers: dict[str, str] = {
         "User-Agent": user_agent.strip() or DEFAULT_USER_AGENT,
         "Accept": "*/*",
         "Accept-Encoding": "identity",
+        "Connection": "keep-alive",
     }
     if referer.strip():
         merged_headers["Referer"] = referer.strip()
@@ -374,8 +418,8 @@ class DownloadEngine:
         target_dir = Path(save_dir or settings["save_folder"])
         target_dir.mkdir(parents=True, exist_ok=True)
 
-        seg_count = segments_count if segments_count is not None else int(settings.get("segments_count", 8))
-        seg_count = max(1, min(16, int(seg_count)))
+        seg_count = segments_count if segments_count is not None else int(settings.get("segments_count", DEFAULT_SEGMENTS))
+        seg_count = max(1, min(MAX_SEGMENTS, int(seg_count)))
 
         resolved_name = sanitize_filename(filename or extract_filename_from_url(url))
         category = categorize_filename(resolved_name)
@@ -741,11 +785,11 @@ class DownloadEngine:
     ) -> None:
         download_id = row["id"]
         segments = self.db.get_segments(download_id)
+        desired_n = max(1, min(MAX_SEGMENTS, int(row.get("segments_count") or DEFAULT_SEGMENTS)))
 
         if not segments:
-            desired_n = max(1, min(16, int(row.get("segments_count") or 8)))
-            # Ensure each segment gets at least 64 KB
-            n = max(1, min(desired_n, total_size // CHUNK_SIZE or 1))
+            # Ensure each initial segment gets at least MIN_STEAL_BYTES
+            n = max(1, min(desired_n, total_size // MIN_STEAL_BYTES or 1))
             chunk_len = total_size // n
             built: list[tuple[int, int, int]] = []
             for idx in range(n):
@@ -781,197 +825,325 @@ class DownloadEngine:
                 f.truncate(total_size)
         dlog(f"preallocate done id={download_id} elapsed={time.monotonic() - t_pre:.3f}s size={total_size}")
 
-        already_done = sum(int(seg["downloaded_bytes"]) for seg in segments)
+        # In-memory segment table supporting lock-coordinated dynamic splitting (work-stealing)
+        coord_lock = threading.Lock()
+        seg_table: dict[int, dict[str, Any]] = {}
+        for seg in segments:
+            idx = int(seg["segment_index"])
+            start = int(seg["start_byte"])
+            end = int(seg["end_byte"])
+            done = int(seg["downloaded_bytes"])
+            seg_len = max(0, end - start + 1)
+            status = "completed" if done >= seg_len else ("completed" if seg["status"] == "completed" else "pending")
+            seg_table[idx] = {
+                "idx": idx,
+                "start": start,
+                "end": end,
+                "done": min(done, seg_len),
+                "status": status,
+                "start_t": time.monotonic(),
+            }
+        next_seg_idx = (max(seg_table.keys()) + 1) if seg_table else 0
+        structure_dirty = [False]
+
+        already_done = sum(s["done"] for s in seg_table.values())
         with state.lock:
             state.downloaded_bytes = already_done
         self.db.update_download(download_id, downloaded_bytes=already_done)
 
-        pending_segments = [seg for seg in segments if seg["status"] != "completed"]
-        if not pending_segments:
+        if all(s["status"] == "completed" for s in seg_table.values()):
             return
 
-        mem_lock = threading.Lock()
-        mem_progress: dict[int, tuple[int, str]] = {
-            int(seg["segment_index"]): (int(seg["downloaded_bytes"]), str(seg["status"]))
-            for seg in segments
-        }
-        last_batch_flush = [time.monotonic()]
+        # Background SQLite flusher so network workers never block on disk commits
+        flusher_stop = threading.Event()
         last_ui_notify = [time.monotonic()]
         notify_lock = threading.Lock()
+        stop_evs = (state.pause_event, state.cancel_event, self._stop_all)
 
-        def _flush_segments(force: bool = False) -> None:
-            now = time.monotonic()
-            with mem_lock:
-                if not force and (now - last_batch_flush[0] < 1.0):
-                    return
-                last_batch_flush[0] = now
-                batch = [(idx, done, st) for idx, (done, st) in mem_progress.items()]
-                total_done = sum(done for done, _ in mem_progress.values())
-            self.db.update_segments_batch(download_id, batch, total_done)
-
-        def _set_mem_seg(seg_idx: int, seg_done: int, seg_status: str) -> None:
-            with mem_lock:
-                mem_progress[seg_idx] = (seg_done, seg_status)
-
-        def _segment_worker(seg: dict[str, Any]) -> None:
-            seg_idx = int(seg["segment_index"])
-            start_byte = int(seg["start_byte"])
-            end_byte = int(seg["end_byte"])
-            seg_done = int(seg["downloaded_bytes"])
-            seg_total = end_byte - start_byte + 1
-            seg_start_t = time.monotonic()
-
-            if seg_done >= seg_total:
-                _set_mem_seg(seg_idx, seg_total, "completed")
-                _flush_segments(force=True)
-                with state.lock:
-                    state.segment_timings[seg_idx] = (seg_start_t, time.monotonic(), seg_total)
-                return
-
-            _set_mem_seg(seg_idx, seg_done, "downloading")
-            attempt = 0
-
-            while True:
-                if state.pause_event.is_set() or state.cancel_event.is_set() or self._stop_all.is_set():
-                    _set_mem_seg(seg_idx, seg_done, "pending")
-                    _flush_segments(force=True)
-                    return
-
-                req_start = start_byte + seg_done
-                if req_start > end_byte:
-                    _set_mem_seg(seg_idx, seg_total, "completed")
-                    _flush_segments(force=True)
-                    with state.lock:
-                        state.segment_timings[seg_idx] = (seg_start_t, time.monotonic(), seg_total)
-                    return
-
-                session = _build_session(
-                    headers=row.get("headers"),
-                    cookies=row.get("cookies"),
-                    user_agent=row.get("user_agent") or "",
-                    referer=row.get("referer") or "",
-                    basic_auth_user=row.get("basic_auth_user") or "",
-                    basic_auth_pass=row.get("basic_auth_pass") or "",
-                    proxy_url=proxy_url,
-                )
+        def _flush_snapshot(force: bool = False) -> None:
+            with coord_lock:
+                snapshot = [
+                    (s["idx"], s["start"], s["end"], s["done"], s["status"])
+                    for s in seg_table.values()
+                ]
+                total_done = sum(s["done"] for s in seg_table.values())
+                need_upsert = structure_dirty[0]
+                if need_upsert:
+                    structure_dirty[0] = False
+            if need_upsert:
                 try:
-                    t_req = time.monotonic()
-                    dlog(f"seg[{seg_idx}] request sent id={download_id} range={req_start}-{end_byte}")
-                    with session.get(
-                        url,
-                        headers={"Range": f"bytes={req_start}-{end_byte}"},
-                        stream=True,
-                        allow_redirects=True,
-                        timeout=(8, 15),
-                    ) as resp:
-                        if resp.status_code in {401, 403, 404, 416}:
-                            raise DownloadError(_classify_http_error(resp.status_code))
-                        if resp.status_code >= 400:
-                            raise requests.HTTPError(_classify_http_error(resp.status_code), response=resp)
-
-                        # Handle rare servers that ignore Range mid-stream and send 200
-                        if resp.status_code == 200 and req_start > 0:
-                            raise DownloadError("Server stopped supporting byte ranges during resume.")
-
-                        first_byte_logged = False
-                        with open(part_path, "r+b") as fh:
-                            fh.seek(req_start)
-                            for chunk in resp.iter_content(chunk_size=CHUNK_SIZE):
-                                if state.pause_event.is_set() or state.cancel_event.is_set() or self._stop_all.is_set():
-                                    fh.flush()
-                                    _set_mem_seg(seg_idx, seg_done, "pending")
-                                    _flush_segments(force=True)
-                                    return
-                                if not chunk:
-                                    continue
-
-                                if not first_byte_logged:
-                                    first_byte_logged = True
-                                    dlog(
-                                        f"seg[{seg_idx}] first byte received id={download_id} "
-                                        f"elapsed={time.monotonic() - t_req:.3f}s"
-                                    )
-                                    self._set_stage(state, "")
-
-                                # Respect both global and per-download rate limiters
-                                stop_evs = [state.pause_event, state.cancel_event, self._stop_all]
-                                if not self.global_limiter.acquire(len(chunk), stop_evs):
-                                    fh.flush()
-                                    _set_mem_seg(seg_idx, seg_done, "pending")
-                                    _flush_segments(force=True)
-                                    return
-                                if not state.speed_limiter.acquire(len(chunk), stop_evs):
-                                    fh.flush()
-                                    _set_mem_seg(seg_idx, seg_done, "pending")
-                                    _flush_segments(force=True)
-                                    return
-
-                                remaining = seg_total - seg_done
-                                if remaining <= 0:
-                                    break
-                                write_slice = chunk[:remaining]
-                                fh.write(write_slice)
-                                written = len(write_slice)
-                                seg_done += written
-                                state.add_bytes(written)
-                                attempt = 0  # Reset backoff once bytes flow
-                                _set_mem_seg(seg_idx, seg_done, "downloading")
-                                _flush_segments(force=False)
-
-                                now = time.monotonic()
-                                with notify_lock:
-                                    if now - last_ui_notify[0] >= 0.45:
-                                        last_ui_notify[0] = now
-                                        self._notify_update(download_id)
-
-                            fh.flush()
-
-                        if seg_done >= seg_total:
-                            _set_mem_seg(seg_idx, seg_total, "completed")
-                            _flush_segments(force=True)
-                            with state.lock:
-                                state.segment_timings[seg_idx] = (seg_start_t, time.monotonic(), seg_total)
-                            return
-                        # Stream ended early -> retry remaining bytes
-                        raise requests.ConnectionError("Connection closed before segment finished.")
-                except DownloadError as exc:
-                    _set_mem_seg(seg_idx, seg_done, "failed")
-                    _flush_segments(force=True)
-                    dlog(f"seg[{seg_idx}] fatal error id={download_id} err={exc!r}")
+                    self.db.sync_segments_snapshot(download_id, snapshot, total_done)
+                except Exception:
+                    with coord_lock:
+                        structure_dirty[0] = True
                     raise
-                except Exception as exc:
-                    attempt += 1
-                    _set_mem_seg(seg_idx, seg_done, "pending")
-                    dlog(f"seg[{seg_idx}] retry {attempt}/{MAX_RETRIES} id={download_id} err={exc!r}")
-                    if attempt > MAX_RETRIES:
-                        _set_mem_seg(seg_idx, seg_done, "failed")
-                        _flush_segments(force=True)
-                        raise DownloadError(_classify_exception(exc)) from exc
-                    backoff = min(8.0, 1.5 * (2 ** (attempt - 1))) + random.uniform(0.0, 0.5)
-                    self._set_stage(state, f"Retrying {attempt}/{MAX_RETRIES} in {int(round(backoff))}s")
-                    deadline = time.monotonic() + backoff
-                    while time.monotonic() < deadline:
-                        if state.pause_event.is_set() or state.cancel_event.is_set() or self._stop_all.is_set():
-                            _flush_segments(force=True)
-                            return
-                        time.sleep(0.1)
-                finally:
-                    session.close()
+            else:
+                batch = [(idx, done, st) for idx, _s, _e, done, st in snapshot]
+                self.db.update_segments_batch(download_id, batch, total_done)
 
-        pool_size = max(1, min(16, len(pending_segments)))
-        errors: list[Exception] = []
-        with ThreadPoolExecutor(max_workers=pool_size, thread_name_prefix=f"seg-{download_id[:6]}") as seg_pool:
-            futures = [seg_pool.submit(_segment_worker, seg) for seg in pending_segments]
-            for fut in as_completed(futures):
+        def _flusher_loop() -> None:
+            while not flusher_stop.wait(1.5):
                 try:
-                    fut.result()
-                except Exception as exc:
-                    errors.append(exc)
-                    state.pause_event.set()  # Stop sibling threads cleanly on fatal segment error
+                    _flush_snapshot()
+                except Exception:
+                    pass
 
-        _flush_segments(force=True)
+        flusher_thread = threading.Thread(
+            target=_flusher_loop,
+            name=f"da-flush-{download_id[:6]}",
+            daemon=True,
+        )
+        flusher_thread.start()
+
+        def _claim_or_steal_segment() -> Optional[dict[str, Any]]:
+            nonlocal next_seg_idx
+            with coord_lock:
+                # 1. Claim any pending segment first
+                for seg in seg_table.values():
+                    if seg["status"] == "pending":
+                        seg_len = seg["end"] - seg["start"] + 1
+                        if seg["done"] >= seg_len:
+                            seg["status"] = "completed"
+                            continue
+                        seg["status"] = "downloading"
+                        seg["start_t"] = time.monotonic()
+                        return seg
+
+                # 2. IDM-style dynamic work-stealing: split the largest remaining active segment
+                best_seg: Optional[dict[str, Any]] = None
+                best_rem = 0
+                for seg in seg_table.values():
+                    if seg["status"] == "downloading":
+                        rem = seg["end"] - (seg["start"] + seg["done"]) + 1
+                        if rem > best_rem:
+                            best_rem = rem
+                            best_seg = seg
+
+                if best_seg is not None and best_rem >= 2 * MIN_STEAL_BYTES:
+                    cur_pos = best_seg["start"] + best_seg["done"]
+                    mid = cur_pos + (best_rem // 2)
+                    old_end = best_seg["end"]
+                    best_seg["end"] = mid - 1
+
+                    new_idx = next_seg_idx
+                    next_seg_idx += 1
+                    new_seg = {
+                        "idx": new_idx,
+                        "start": mid,
+                        "end": old_end,
+                        "done": 0,
+                        "status": "downloading",
+                        "start_t": time.monotonic(),
+                    }
+                    seg_table[new_idx] = new_seg
+                    structure_dirty[0] = True
+                    dlog(
+                        f"seg[{new_idx}] split from seg[{best_seg['idx']}] "
+                        f"id={download_id} range={mid}-{old_end} (stolen={old_end - mid + 1})"
+                    )
+                    return new_seg
+                return None
+
+        def _worker_loop() -> None:
+            session = _build_session(
+                headers=row.get("headers"),
+                cookies=row.get("cookies"),
+                user_agent=row.get("user_agent") or "",
+                referer=row.get("referer") or "",
+                basic_auth_user=row.get("basic_auth_user") or "",
+                basic_auth_pass=row.get("basic_auth_pass") or "",
+                proxy_url=proxy_url,
+                pool_size=4,
+            )
+            fh = None
+            fh_pos = -1
+            try:
+                fh = open(part_path, "r+b", buffering=WRITE_BUFFER_SIZE)
+                while True:
+                    if state.pause_event.is_set() or state.cancel_event.is_set() or self._stop_all.is_set():
+                        return
+
+                    seg = _claim_or_steal_segment()
+                    if seg is None:
+                        return
+
+                    seg_idx = seg["idx"]
+                    attempt = 0
+
+                    while True:
+                        if state.pause_event.is_set() or state.cancel_event.is_set() or self._stop_all.is_set():
+                            with coord_lock:
+                                seg["status"] = "pending"
+                            return
+
+                        with coord_lock:
+                            req_start = seg["start"] + seg["done"]
+                            req_end = seg["end"]
+                            if req_start > req_end:
+                                seg["status"] = "completed"
+                                seg_done_final = seg["done"]
+                                seg_start_t = seg["start_t"]
+                                break_done = True
+                            else:
+                                break_done = False
+
+                        if break_done:
+                            with state.lock:
+                                state.segment_timings[seg_idx] = (seg_start_t, time.monotonic(), seg_done_final)
+                            break
+
+                        try:
+                            t_req = time.monotonic()
+                            dlog(f"seg[{seg_idx}] request sent id={download_id} range={req_start}-{req_end}")
+                            with session.get(
+                                url,
+                                headers={"Range": f"bytes={req_start}-{req_end}"},
+                                stream=True,
+                                allow_redirects=True,
+                                timeout=(8, 15),
+                            ) as resp:
+                                if resp.status_code in {401, 403, 404, 416}:
+                                    raise DownloadError(_classify_http_error(resp.status_code))
+                                if resp.status_code >= 400:
+                                    raise requests.HTTPError(_classify_http_error(resp.status_code), response=resp)
+                                if resp.status_code == 200 and req_start > 0:
+                                    raise DownloadError("Server stopped supporting byte ranges during resume.")
+
+                                first_byte_logged = False
+                                if fh_pos != req_start:
+                                    fh.seek(req_start)
+                                    fh_pos = req_start
+
+                                for chunk in _iter_fast_chunks(resp, CHUNK_SIZE):
+                                    if state.pause_event.is_set() or state.cancel_event.is_set() or self._stop_all.is_set():
+                                        with coord_lock:
+                                            seg["status"] = "pending"
+                                        fh.flush()
+                                        return
+
+                                    if not first_byte_logged:
+                                        first_byte_logged = True
+                                        dlog(
+                                            f"seg[{seg_idx}] first byte received id={download_id} "
+                                            f"elapsed={time.monotonic() - t_req:.3f}s"
+                                        )
+                                        self._set_stage(state, "")
+
+                                    # Fast lock-free skip when no speed limits are active
+                                    if not self.global_limiter.is_unlimited:
+                                        if not self.global_limiter.acquire(len(chunk), stop_evs):
+                                            with coord_lock:
+                                                seg["status"] = "pending"
+                                            fh.flush()
+                                            return
+                                    if not state.speed_limiter.is_unlimited:
+                                        if not state.speed_limiter.acquire(len(chunk), stop_evs):
+                                            with coord_lock:
+                                                seg["status"] = "pending"
+                                            fh.flush()
+                                            return
+
+                                    # Atomically reserve byte range against concurrent dynamic splits
+                                    with coord_lock:
+                                        write_pos = seg["start"] + seg["done"]
+                                        remaining = seg["end"] - write_pos + 1
+                                        if remaining <= 0:
+                                            seg["status"] = "completed"
+                                            write_slice = b""
+                                            hit_end = True
+                                        else:
+                                            nbytes = min(len(chunk), remaining)
+                                            write_slice = chunk if nbytes == len(chunk) else chunk[:nbytes]
+                                            seg["done"] += nbytes
+                                            hit_end = nbytes >= remaining
+                                            if hit_end:
+                                                seg["status"] = "completed"
+
+                                    if write_slice:
+                                        if fh_pos != write_pos:
+                                            fh.seek(write_pos)
+                                            fh_pos = write_pos
+                                        fh.write(write_slice)
+                                        written = len(write_slice)
+                                        fh_pos += written
+                                        state.add_bytes(written)
+                                        attempt = 0
+
+                                        now = time.monotonic()
+                                        with notify_lock:
+                                            if now - last_ui_notify[0] >= 0.45:
+                                                last_ui_notify[0] = now
+                                                self._notify_update(download_id)
+
+                                    if hit_end:
+                                        break
+
+                                fh.flush()
+
+                            with coord_lock:
+                                done_now = seg["status"] == "completed" or (seg["start"] + seg["done"] > seg["end"])
+                                if done_now:
+                                    seg["status"] = "completed"
+                                    seg_done_final = seg["done"]
+                                    seg_start_t = seg["start_t"]
+
+                            if done_now:
+                                with state.lock:
+                                    state.segment_timings[seg_idx] = (seg_start_t, time.monotonic(), seg_done_final)
+                                break
+                            raise requests.ConnectionError("Connection closed before segment finished.")
+                        except DownloadError as exc:
+                            with coord_lock:
+                                seg["status"] = "failed"
+                            dlog(f"seg[{seg_idx}] fatal error id={download_id} err={exc!r}")
+                            raise
+                        except Exception as exc:
+                            attempt += 1
+                            with coord_lock:
+                                seg["status"] = "pending"
+                            dlog(f"seg[{seg_idx}] retry {attempt}/{MAX_RETRIES} id={download_id} err={exc!r}")
+                            if attempt > MAX_RETRIES:
+                                with coord_lock:
+                                    seg["status"] = "failed"
+                                raise DownloadError(_classify_exception(exc)) from exc
+                            backoff = min(8.0, 1.5 * (2 ** (attempt - 1))) + random.uniform(0.0, 0.5)
+                            self._set_stage(state, f"Retrying {attempt}/{MAX_RETRIES} in {int(round(backoff))}s")
+                            deadline = time.monotonic() + backoff
+                            while time.monotonic() < deadline:
+                                if state.pause_event.is_set() or state.cancel_event.is_set() or self._stop_all.is_set():
+                                    return
+                                time.sleep(0.1)
+                            with coord_lock:
+                                seg["status"] = "downloading"
+            finally:
+                if fh is not None:
+                    try:
+                        fh.flush()
+                        fh.close()
+                    except Exception:
+                        pass
+                session.close()
+
+        pending_or_active = sum(1 for s in seg_table.values() if s["status"] != "completed")
+        # Launch up to desired_n persistent workers (even if fewer initial segments exist, extra workers steal halves immediately)
+        max_possible = max(1, min(MAX_SEGMENTS, desired_n, total_size // MIN_STEAL_BYTES or 1))
+        pool_size = max(max_possible, min(MAX_SEGMENTS, pending_or_active))
+        errors: list[Exception] = []
+        try:
+            with ThreadPoolExecutor(max_workers=pool_size, thread_name_prefix=f"seg-{download_id[:6]}") as seg_pool:
+                futures = [seg_pool.submit(_worker_loop) for _ in range(pool_size)]
+                for fut in as_completed(futures):
+                    try:
+                        fut.result()
+                    except Exception as exc:
+                        errors.append(exc)
+                        state.pause_event.set()
+        finally:
+            flusher_stop.set()
+            flusher_thread.join(timeout=2.0)
+            _flush_snapshot(force=True)
+
         if errors and not state.cancel_event.is_set():
-            # Distinguish intentional user pause from fatal error
             state.pause_event.clear()
             raise errors[0]
 
@@ -987,81 +1159,82 @@ class DownloadEngine:
         """Single-connection fallback when Range requests are unsupported."""
         download_id = row["id"]
         attempt = 0
+        stop_evs = (state.pause_event, state.cancel_event, self._stop_all)
 
-        while True:
-            if state.pause_event.is_set() or state.cancel_event.is_set() or self._stop_all.is_set():
-                return
+        session = _build_session(
+            headers=row.get("headers"),
+            cookies=row.get("cookies"),
+            user_agent=row.get("user_agent") or "",
+            referer=row.get("referer") or "",
+            basic_auth_user=row.get("basic_auth_user") or "",
+            basic_auth_pass=row.get("basic_auth_pass") or "",
+            proxy_url=proxy_url,
+            pool_size=4,
+        )
+        try:
+            while True:
+                if state.pause_event.is_set() or state.cancel_event.is_set() or self._stop_all.is_set():
+                    return
 
-            with state.lock:
-                state.downloaded_bytes = 0
-            session = _build_session(
-                headers=row.get("headers"),
-                cookies=row.get("cookies"),
-                user_agent=row.get("user_agent") or "",
-                referer=row.get("referer") or "",
-                basic_auth_user=row.get("basic_auth_user") or "",
-                basic_auth_pass=row.get("basic_auth_pass") or "",
-                proxy_url=proxy_url,
-            )
-            try:
-                t_req = time.monotonic()
-                dlog(f"single request sent id={download_id}")
-                with session.get(url, stream=True, allow_redirects=True, timeout=(8, 15)) as resp:
-                    if resp.status_code >= 400:
-                        if resp.status_code in {401, 403, 404}:
-                            raise DownloadError(_classify_http_error(resp.status_code))
-                        raise requests.HTTPError(_classify_http_error(resp.status_code), response=resp)
+                with state.lock:
+                    state.downloaded_bytes = 0
+                try:
+                    t_req = time.monotonic()
+                    dlog(f"single request sent id={download_id}")
+                    with session.get(url, stream=True, allow_redirects=True, timeout=(8, 15)) as resp:
+                        if resp.status_code >= 400:
+                            if resp.status_code in {401, 403, 404}:
+                                raise DownloadError(_classify_http_error(resp.status_code))
+                            raise requests.HTTPError(_classify_http_error(resp.status_code), response=resp)
 
-                    last_flush = time.monotonic()
-                    first_byte_logged = False
-                    with open(part_path, "wb") as fh:
-                        for chunk in resp.iter_content(chunk_size=CHUNK_SIZE):
-                            if state.pause_event.is_set() or state.cancel_event.is_set() or self._stop_all.is_set():
-                                return
-                            if not chunk:
-                                continue
-                            if not first_byte_logged:
-                                first_byte_logged = True
-                                dlog(
-                                    f"single first byte received id={download_id} "
-                                    f"elapsed={time.monotonic() - t_req:.3f}s"
-                                )
-                                self._set_stage(state, "")
-                            stop_evs = [state.pause_event, state.cancel_event, self._stop_all]
-                            if not self.global_limiter.acquire(len(chunk), stop_evs):
-                                return
-                            if not state.speed_limiter.acquire(len(chunk), stop_evs):
-                                return
-                            fh.write(chunk)
-                            state.add_bytes(len(chunk))
-                            attempt = 0
-                            now = time.monotonic()
-                            if now - last_flush >= 1.0:
-                                fh.flush()
-                                last_flush = now
-                                self.db.update_download(
-                                    download_id,
-                                    downloaded_bytes=state.downloaded_bytes,
-                                )
-                                self._notify_update(download_id)
-                        fh.flush()
-                self.db.update_download(download_id, downloaded_bytes=state.downloaded_bytes)
-                return
-            except DownloadError:
-                raise
-            except Exception as exc:
-                attempt += 1
-                if attempt > MAX_RETRIES:
-                    raise DownloadError(_classify_exception(exc)) from exc
-                backoff = min(8.0, 1.5 * (2 ** (attempt - 1))) + random.uniform(0.0, 0.5)
-                self._set_stage(state, f"Retrying {attempt}/{MAX_RETRIES} in {int(round(backoff))}s")
-                deadline = time.monotonic() + backoff
-                while time.monotonic() < deadline:
-                    if state.pause_event.is_set() or state.cancel_event.is_set() or self._stop_all.is_set():
-                        return
-                    time.sleep(0.1)
-            finally:
-                session.close()
+                        last_flush = time.monotonic()
+                        first_byte_logged = False
+                        with open(part_path, "wb", buffering=WRITE_BUFFER_SIZE) as fh:
+                            for chunk in _iter_fast_chunks(resp, CHUNK_SIZE):
+                                if state.pause_event.is_set() or state.cancel_event.is_set() or self._stop_all.is_set():
+                                    return
+                                if not first_byte_logged:
+                                    first_byte_logged = True
+                                    dlog(
+                                        f"single first byte received id={download_id} "
+                                        f"elapsed={time.monotonic() - t_req:.3f}s"
+                                    )
+                                    self._set_stage(state, "")
+                                if not self.global_limiter.is_unlimited:
+                                    if not self.global_limiter.acquire(len(chunk), stop_evs):
+                                        return
+                                if not state.speed_limiter.is_unlimited:
+                                    if not state.speed_limiter.acquire(len(chunk), stop_evs):
+                                        return
+                                fh.write(chunk)
+                                state.add_bytes(len(chunk))
+                                attempt = 0
+                                now = time.monotonic()
+                                if now - last_flush >= 1.5:
+                                    last_flush = now
+                                    self.db.update_download(
+                                        download_id,
+                                        downloaded_bytes=state.downloaded_bytes,
+                                    )
+                                    self._notify_update(download_id)
+                            fh.flush()
+                    self.db.update_download(download_id, downloaded_bytes=state.downloaded_bytes)
+                    return
+                except DownloadError:
+                    raise
+                except Exception as exc:
+                    attempt += 1
+                    if attempt > MAX_RETRIES:
+                        raise DownloadError(_classify_exception(exc)) from exc
+                    backoff = min(8.0, 1.5 * (2 ** (attempt - 1))) + random.uniform(0.0, 0.5)
+                    self._set_stage(state, f"Retrying {attempt}/{MAX_RETRIES} in {int(round(backoff))}s")
+                    deadline = time.monotonic() + backoff
+                    while time.monotonic() < deadline:
+                        if state.pause_event.is_set() or state.cancel_event.is_set() or self._stop_all.is_set():
+                            return
+                        time.sleep(0.1)
+        finally:
+            session.close()
 
     def _finalize_completed(
         self,

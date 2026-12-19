@@ -19,7 +19,7 @@ def utc_now_iso() -> str:
 
 DEFAULT_SETTINGS: dict[str, str] = {
     "save_folder": str(get_default_download_dir()),
-    "segments_count": "8",
+    "segments_count": "16",
     "global_speed_limit_kbps": "0",
     "max_parallel_downloads": "3",
     "proxy_url": "",
@@ -363,6 +363,38 @@ class Database:
                         """,
                         (int(downloaded_bytes), download_id, int(seg_idx)),
                     )
+            conn.execute(
+                "UPDATE downloads SET downloaded_bytes = ?, updated_at = ? WHERE id = ?",
+                (int(total_downloaded_bytes), now, download_id),
+            )
+            conn.commit()
+
+    def sync_segments_snapshot(
+        self,
+        download_id: str,
+        segments_snapshot: list[tuple[int, int, int, int, str]],
+        total_downloaded_bytes: int,
+    ) -> None:
+        """Upsert full segment ranges/progress (supports dynamic splits) in one transaction."""
+        now = utc_now_iso()
+        with self._lock:
+            conn = self._get_conn()
+            conn.executemany(
+                """
+                INSERT INTO segments (
+                    download_id, segment_index, start_byte, end_byte, downloaded_bytes, status
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(download_id, segment_index) DO UPDATE SET
+                    start_byte = excluded.start_byte,
+                    end_byte = excluded.end_byte,
+                    downloaded_bytes = excluded.downloaded_bytes,
+                    status = excluded.status
+                """,
+                [
+                    (download_id, int(idx), int(start), int(end), int(done), str(status))
+                    for idx, start, end, done, status in segments_snapshot
+                ],
+            )
             conn.execute(
                 "UPDATE downloads SET downloaded_bytes = ?, updated_at = ? WHERE id = ?",
                 (int(total_downloaded_bytes), now, download_id),
