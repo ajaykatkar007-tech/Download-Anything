@@ -108,10 +108,12 @@ class RuntimeTransferState:
     def snapshot_metrics(self) -> tuple[float, Optional[float], int]:
         """Speed, ETA and byte count for the UI, with a stalled transfer shown as 0 B/s."""
         with self.lock:
-            speed = self.speed_bps
             if self._speed_samples and (time.monotonic() - self._speed_samples[-1][0]) > 1.0:
-                speed = 0.0
-            return speed, self.eta_seconds, self.downloaded_bytes
+                # Stalled: no bytes are arriving, so the previous rate and the ETA derived
+                # from it are both meaningless. Report them as unknown ("--" in the UI)
+                # instead of leaving a frozen estimate next to a zero speed.
+                return 0.0, None, self.downloaded_bytes
+            return self.speed_bps, self.eta_seconds, self.downloaded_bytes
 
 
 class _TunedHTTPAdapter(HTTPAdapter):
